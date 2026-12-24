@@ -105,6 +105,31 @@ The [user guide](Sources/ModeRunnerApp/Resources/Usage.md) covers modes, command
 menus, seeds, pins, and process recovery. It is also available offline from the
 app’s **Documentation** menu.
 
+## URL aliases
+
+Add optional `url_aliases` to a configured script to use a local domain in the
+shortcut above its log:
+
+```yaml
+url_aliases:
+  - from: http://localhost:4010
+    to: https://cosmic-archive.test
+```
+
+The shortcut opens the alias. In the log, the original link stays clickable and
+the alias appears beside it in parentheses:
+`http://localhost:4010/ (https://cosmic-archive.test/)`. Paths, queries, and
+fragments are preserved; other ports and protocols are unchanged. Loopback
+names `localhost`, `127.0.0.1`, and `[::1]` match the same source origin.
+Without this property, link behavior is unchanged. Reload configuration to
+apply alias edits to existing configured runs.
+
+Aliases affect display only. They do not set up DNS, a proxy, or certificates.
+See the [Cosmic Archive local HTTPS walkthrough](docs/local-https.md) for a
+complete macOS setup using Colima, Docker, Caddy, and a trusted local CA. The
+Cosmic Archive entries in `Examples/config.example.yaml` include an opt-in
+commented example.
+
 ## Why I built Mode Runner
 
 Mode Runner grew out of my years of working as a frontend developer.

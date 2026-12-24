@@ -205,9 +205,11 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
     public let shell: String?
     public let cwd: String?
     public let environment: [String: String]
+    public let urlAliases: [URLAlias]
 
     enum CodingKeys: String, CodingKey {
         case id, title, executable, arguments, command, shell, cwd, environment
+        case urlAliases = "url_aliases"
     }
 
     public init(from decoder: Decoder) throws {
@@ -220,6 +222,7 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
         shell = try container.decodeIfPresent(String.self, forKey: .shell)
         cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
         environment = try container.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
+        urlAliases = try container.decodeIfPresent([URLAlias].self, forKey: .urlAliases) ?? []
     }
 
     public init(
@@ -230,7 +233,8 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
         command: String? = nil,
         shell: String? = nil,
         cwd: String? = nil,
-        environment: [String: String] = [:]
+        environment: [String: String] = [:],
+        urlAliases: [URLAlias] = []
     ) {
         self.id = id
         self.title = title
@@ -240,6 +244,7 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
         self.shell = shell
         self.cwd = cwd
         self.environment = environment
+        self.urlAliases = urlAliases
     }
 
     public var displayCommand: String {
@@ -259,6 +264,15 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
     }
 
     fileprivate func validate(fileManager: FileManager) throws {
+        var aliasOrigins = Set<String>()
+        for alias in urlAliases {
+            guard alias.isValid else {
+                throw ConfigurationError.invalidScript(id: id, reason: "url_aliases requires HTTP(S) origins without credentials, paths, queries, or fragments")
+            }
+            guard aliasOrigins.insert(alias.sourceOriginKey).inserted else {
+                throw ConfigurationError.invalidScript(id: id, reason: "url_aliases contains duplicate source origins")
+            }
+        }
         let hasExecutable = !(executable?.isEmpty ?? true)
         let hasCommand = !(command?.isEmpty ?? true)
         guard hasExecutable != hasCommand else {
@@ -289,7 +303,8 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
             command: command,
             shell: shell,
             cwd: baseDirectory.appending(path: cwd).standardizedFileURL.path,
-            environment: environment
+            environment: environment,
+            urlAliases: urlAliases
         )
     }
 }

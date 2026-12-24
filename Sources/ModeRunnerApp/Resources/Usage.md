@@ -116,3 +116,27 @@ Use the pin button on a process log tab to keep it visible when switching projec
 Pinned processes keep running when starting another mode. A conflicting port in a pinned process blocks the entire launch before any processes are stopped; the warning identifies the port, process, and original project. Explicit Stop and Reload actions still control pinned processes. Returning to a mode reuses its running pinned commands.
 
 Before starting a different mode, a confirmation names the running mode and lists every unpinned process that will be stopped. Cancel leaves the current processes running. Confirm stops the listed processes and launches the new mode. For an individual process with a configured port, only conflicting unpinned processes are stopped after confirmation. Commands without a configured port use the mode change confirmation.
+
+## URL aliases
+
+A configured script can include optional origin mappings:
+
+```yaml
+url_aliases:
+  - from: http://localhost:4010
+    to: https://cosmic-archive.test
+```
+
+The link above the log uses the alias. The log retains its original link and
+adds the alias in parentheses, with both links clickable. Paths, queries,
+percent encoding, and fragments are preserved. The original output buffer is
+unchanged. Loopback names `localhost`, `127.0.0.1`, and `[::1]` are equivalent
+for matching, but the protocol and effective port must match. Both mapping
+values must be HTTP(S) origins without credentials, paths (except `/`), queries,
+or fragments. Duplicate source origins are rejected; mappings do not chain.
+Reload configuration to update aliases for existing configured runs.
+
+This property changes display only. Configure the domain, proxy, and trusted
+certificate separately before enabling it. The repository's
+`docs/local-https.md` guide walks through Cosmic Archive with Colima and
+Caddy on macOS.

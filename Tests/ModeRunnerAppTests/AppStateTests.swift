@@ -817,3 +817,67 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     #expect(button.numberOfItems == files.count)
     #expect(button.title == files[1].lastPathComponent)
 }
+
+@MainActor
+@Test func aliasReloadUpdatesRunningProcessWithoutRestartingOrRewritingOutput() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appending(path: "config.yaml")
+    let yaml = """
+    tabs:
+      - id: cosmic
+        title: Cosmic Archive
+        buttons:
+          - id: mock
+            title: Mock
+            on_deactivate: {sigint: true, sigkill: true, timeout: 0.2s}
+            scripts:
+              - id: frontend
+                title: Frontend · :4010
+                executable: /bin/sh
+                arguments: [-c, 'echo http://localhost:4010/; exec /bin/sleep 30']
+                cwd: \(directory.path)
+                url_aliases:
+                  - from: http://localhost:4010
+                    to: https://cosmic-archive.test
+    """
+    try yaml.write(to: file, atomically: true, encoding: .utf8)
+    let state = AppState(requireStopConfirmation: false, configURL: file)
+    defer { Task { await state.shutdown() } }
+    let tab = try #require(state.selectedTab)
+    state.startMode(tab.buttons[0], in: tab)
+    try await waitUntil {
+        state.logs.values.contains { $0.latestRunningLink?.host == "cosmic-archive.test" }
+    }
+    let run = try #require(state.runs.first)
+    let status = state.logs[run.id]?.status
+    let raw = state.logs[run.id]?.buffer.string
+    try yaml.replacingOccurrences(of: "https://cosmic-archive.test", with: "https://archive.test")
+        .write(to: file, atomically: true, encoding: .utf8)
+    state.reload()
+    try await waitUntil { !state.discoveringProcesses }
+    #expect(state.runs.count == 1)
+    #expect(state.logs[run.id]?.status == status)
+    #expect(state.logs[run.id]?.buffer.string == raw)
+    #expect(state.logs[run.id]?.latestRunningLink?.absoluteString == "https://archive.test/")
+    state.reloadRun(run.id)
+    try await waitUntil {
+        state.restartingRuns.isEmpty && state.logs[run.id]?.latestRunningLink?.absoluteString == "https://archive.test/"
+    }
+    await state.stop(run.id)
+    try await waitUntil { state.logs[run.id]?.status?.isRunning == false }
+    state.startRun(run.id)
+    try await waitUntil {
+        state.startingRuns.isEmpty && state.logs[run.id]?.latestRunningLink?.absoluteString == "https://archive.test/"
+    }
+    let restartedStatus = state.logs[run.id]?.status
+    let withoutAlias = yaml.components(separatedBy: "url_aliases:")[0]
+    try withoutAlias.write(to: file, atomically: true, encoding: .utf8)
+    state.reload()
+    try await waitUntil { !state.discoveringProcesses }
+    #expect(state.logs[run.id]?.urlAliases.isEmpty == true)
+    #expect(state.logs[run.id]?.latestRunningLink?.absoluteString == "http://localhost:4010/")
+    #expect(state.logs[run.id]?.status == restartedStatus)
+    await state.shutdown()
+}

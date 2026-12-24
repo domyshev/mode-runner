@@ -188,3 +188,44 @@ import Testing
     let normalFont = try #require(storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
     #expect(!NSFontManager.shared.traits(of: normalFont).contains(.boldFontMask))
 }
+
+@MainActor
+@Test func logAliasesPreserveOriginalLinksAndHandleStreamingAndConfigurationChanges() throws {
+    let aliases = [URLAlias(from: "http://localhost:4010", to: "https://cosmic-archive.test")]
+    let scroll = makeLogScrollView()
+    let view = try #require(scroll.documentView as? NSTextView)
+    updateLogScrollView(scroll, text: "🚀 Local: http://localhost:40", urlAliases: aliases)
+    #expect(!view.string.contains("cosmic-archive.test"))
+    updateLogScrollView(scroll, text: "🚀 Local: http://localhost:4010", urlAliases: aliases)
+    #expect(view.string == "🚀 Local: http://localhost:4010 (https://cosmic-archive.test)")
+    let raw = "🚀 Local: \u{001B}[32mhttp://localhost:4010/a%20b?q=1#part\u{001B}[0m.\nDocs: https://example.com\n"
+    updateLogScrollView(scroll, text: raw, urlAliases: aliases)
+    #expect(view.string == "🚀 Local: http://localhost:4010/a%20b?q=1#part (https://cosmic-archive.test/a%20b?q=1#part).\nDocs: https://example.com\n")
+    for value in ["http://localhost:4010/a%20b?q=1#part", "https://cosmic-archive.test/a%20b?q=1#part", "https://example.com"] {
+        let range = (view.string as NSString).range(of: value)
+        #expect((view.textStorage?.attribute(.link, at: range.location, effectiveRange: nil) as? URL)?.absoluteString == value)
+    }
+    updateLogScrollView(scroll, text: raw + "Next line\n", urlAliases: aliases)
+    #expect(view.string.components(separatedBy: "cosmic-archive.test").count == 2)
+    updateLogScrollView(scroll, text: raw + "Next line\n")
+    #expect(view.string == stripTerminalEscapes(raw) + "Next line\n")
+    updateLogScrollView(scroll, text: "Trimmed log\nhttp://127.0.0.1:4010/\n", urlAliases: aliases)
+    #expect(view.string == "Trimmed log\nhttp://127.0.0.1:4010/ (https://cosmic-archive.test/)\n")
+    updateLogScrollView(scroll, text: "", urlAliases: aliases)
+    #expect(view.string.isEmpty)
+}
+
+@Test func aliasedShortcutPrefersAppURLAndKeepsRawOutputUnchanged() throws {
+    let aliases = [URLAlias(from: "http://localhost:4010", to: "https://cosmic-archive.test")]
+    var log = ScriptLog(status: .running(pid: 123), configuredRunningLink: URL(string: "http://localhost:4010/"), urlAliases: aliases)
+    #expect(log.latestRunningLink?.absoluteString == "https://cosmic-archive.test/")
+    let raw = "Local: http://127.0.0.1:4010/page?q=1#part\nDocs: https://example.com\n"
+    log.buffer.append(Data(raw.utf8))
+    #expect(log.latestRunningLink?.absoluteString == "https://cosmic-archive.test/page?q=1#part")
+    #expect(log.buffer.string == raw)
+    log.urlAliases = []
+    #expect(log.latestRunningLink?.absoluteString == "https://example.com")
+    log.urlAliases = aliases
+    log.status = .exited(code: 0)
+    #expect(log.latestRunningLink == nil)
+}

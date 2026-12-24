@@ -14,6 +14,10 @@ tabs:
             title: React · :4010
             command: yarn dev:mock
             cwd: ../DemoApplications/cosmic-archive
+            # Optional: set up local HTTPS first; see docs/local-https.md.
+            # url_aliases:
+            #   - from: http://localhost:4010
+            #     to: https://cosmic-archive.test
           - id: mock-server
             title: Mock API · :4015
             command: yarn mock
@@ -29,6 +33,10 @@ tabs:
             title: React · :4010
             command: yarn dev:live
             cwd: ../DemoApplications/cosmic-archive
+            # Optional: set up local HTTPS first; see docs/local-https.md.
+            # url_aliases:
+            #   - from: http://localhost:4010
+            #     to: https://cosmic-archive.test
       - id: seeds
         title: Seeds
         align: right

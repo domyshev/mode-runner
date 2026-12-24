@@ -8,10 +8,17 @@ struct ScriptLog {
     var status: ProcessStatus?
     var configuredRunningLink: URL?
     var hasDetectionMessage = false
+    var urlAliases: [URLAlias] = []
 
     var latestRunningLink: URL? {
         guard case .running = status else { return nil }
-        return detectedLogLinks(in: stripTerminalEscapes(buffer.string)).last?.url ?? configuredRunningLink
+        let links = detectedLogLinks(in: stripTerminalEscapes(buffer.string)).map(\.url)
+        for link in links.reversed() {
+            if let alias = urlAliases.lazy.compactMap({ $0.resolve(link) }).first { return alias }
+        }
+        if let configuredRunningLink,
+           let alias = urlAliases.lazy.compactMap({ $0.resolve(configuredRunningLink) }).first { return alias }
+        return links.last ?? configuredRunningLink
     }
 }
 
@@ -206,6 +213,12 @@ final class AppState: ObservableObject {
                     viewedModes[tab.id] = modes.first?.id
                 }
                 for button in tab.buttons where button.source != nil { refreshCatalog(button, in: tab) }
+            }
+            for run in runs where !run.isMenu {
+                if let script = tabs.first(where: { $0.id == run.tabID })?.buttons
+                    .first(where: { $0.id == run.buttonID })?.scripts.first(where: { $0.id == run.script.id }) {
+                    logs[run.id]?.urlAliases = script.urlAliases
+                }
             }
             selectVisibleOutput()
             discoverExistingProcesses()
@@ -497,7 +510,7 @@ final class AppState: ObservableObject {
     private func reserve(_ script: RunnerScript, button: RunnerMode, tab: RunnerTab, isMenu: Bool, batchID: String? = nil, selectOutput: Bool = true) -> String {
         let id = UUID().uuidString
         runs.append(ScriptRun(id: id, tabID: tab.id, batchID: batchID ?? id, buttonID: button.id, script: script, policy: button.onDeactivate, isMenu: isMenu, isSeed: isMenu && button.source?.type != .packageScripts, contextModeID: isMenu ? viewedModes[tab.id] : button.id))
-        logs[id] = ScriptLog(status: .starting)
+        logs[id] = ScriptLog(status: .starting, urlAliases: script.urlAliases)
         if !isMenu {
             let previousPins = runs.filter {
                 $0.id != id && !$0.isMenu && $0.tabID == tab.id && $0.buttonID == button.id &&
@@ -592,7 +605,7 @@ final class AppState: ObservableObject {
         startingRuns.insert(run.id)
         busyTabs.insert(run.tabID)
         let previousLog = logs[run.id]
-        logs[run.id] = ScriptLog(status: .starting)
+        logs[run.id] = ScriptLog(status: .starting, urlAliases: previousLog?.urlAliases ?? run.script.urlAliases)
         Task {
             defer {
                 startingRuns.remove(run.id)
@@ -671,7 +684,7 @@ final class AppState: ObservableObject {
                 return
             }
             runs[index].requestedStop = false
-            logs[run.id] = ScriptLog(status: .starting)
+            logs[run.id] = ScriptLog(status: .starting, urlAliases: logs[run.id]?.urlAliases ?? run.script.urlAliases)
             if !run.isMenu { activeModes[run.tabID] = run.buttonID }
             await execute(run.id, script: run.script)
             while logs[run.id]?.status == .starting {

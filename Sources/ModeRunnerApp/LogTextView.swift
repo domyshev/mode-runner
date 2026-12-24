@@ -1,16 +1,18 @@
 import AppKit
 import SwiftUI
+import ModeRunnerCore
 
 struct LogTextView: NSViewRepresentable {
     let text: String
     var boldFirstLine = false
+    var urlAliases: [URLAlias] = []
 
     func makeNSView(context: Context) -> NSScrollView {
         makeLogScrollView()
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        updateLogScrollView(scroll, text: text, boldFirstLine: boldFirstLine)
+        updateLogScrollView(scroll, text: text, boldFirstLine: boldFirstLine, urlAliases: urlAliases)
     }
 }
 
@@ -45,8 +47,8 @@ func makeLogScrollView() -> NSScrollView {
 }
 
 @MainActor
-func updateLogScrollView(_ scroll: NSScrollView, text: String, boldFirstLine: Bool = false) {
-    let displayText = stripTerminalEscapes(text)
+func updateLogScrollView(_ scroll: NSScrollView, text: String, boldFirstLine: Bool = false, urlAliases: [URLAlias] = []) {
+    let displayText = logTextWithAliases(stripTerminalEscapes(text), aliases: urlAliases)
     guard let view = scroll.documentView as? NSTextView else { return }
     if view.string == displayText {
         applyLogHeading(to: view.textStorage, bold: boldFirstLine)
@@ -148,4 +150,22 @@ func detectedLogLinks(in text: String, range: NSRange? = nil) -> [(url: URL, ran
         links.append((url, NSRange(location: match.range.location, length: value.utf16.count)))
     }
     return links
+}
+
+/// Decorate the view only; the process output buffer remains unchanged.
+func logTextWithAliases(_ text: String, aliases: [URLAlias]) -> String {
+    guard !aliases.isEmpty else { return text }
+    let source = text as NSString
+    var parts: [String] = []
+    var offset = 0
+    for link in detectedLogLinks(in: text) {
+        guard let alias = aliases.lazy.compactMap({ $0.resolve(link.url) }).first else { continue }
+        let end = NSMaxRange(link.range)
+        parts.append(source.substring(with: NSRange(location: offset, length: end - offset)))
+        parts.append(" (\(alias.absoluteString))")
+        offset = end
+    }
+    guard offset > 0 else { return text }
+    parts.append(source.substring(from: offset))
+    return parts.joined()
 }

@@ -418,7 +418,7 @@ struct MainPopoverView: View {
                     .runnerGlass(tint: .accentColor.opacity(0.1), interactive: true)
                     .background(PointingHandCursorRegion().allowsHitTesting(false))
                 }
-                LogTextView(text: log.buffer.string, boldFirstLine: log.hasDetectionMessage).id(id)
+                LogTextView(text: log.buffer.string, boldFirstLine: log.hasDetectionMessage, urlAliases: log.urlAliases).id(id)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.primary.opacity(0.1)))
             }
