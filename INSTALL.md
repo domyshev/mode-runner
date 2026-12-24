@@ -18,6 +18,9 @@ Your configured projects still need their usual tools and installed dependencies
 Public releases must be signed with Developer ID and notarized by Apple;
 files named `unsigned-preview` are local development artifacts, not public releases.
 
+The app bundle also contains the [Mode Runner CLI](docs/cli.md) at
+`Contents/MacOS/mode-runner`. It can run independently from the menu bar app.
+
 ## First launch
 
 On a fresh installation, Mode Runner copies `config.example.yaml` and the

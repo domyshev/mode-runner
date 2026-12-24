@@ -229,7 +229,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 @MainActor
 enum ModeRunnerApp {
-    static func main() {
+    static func main() async {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--mode-runner-worker" {
+            await ModeRunWorker.run(at: URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
         if CommandLine.arguments.contains("--drain-process-output") {
             ProcessSupervisor.drainInheritedOutput()
             return

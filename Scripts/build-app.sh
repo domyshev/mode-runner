@@ -17,6 +17,7 @@ for ARCHITECTURE in ${=ARCHITECTURES}; do
     BUILD_ARGUMENTS+=(--arch "${ARCHITECTURE}")
 done
 xcrun swift build "${BUILD_ARGUMENTS[@]}" --product ModeRunner
+xcrun swift build "${BUILD_ARGUMENTS[@]}" --product mode-runner
 BIN_DIRECTORY="$(xcrun swift build "${BUILD_ARGUMENTS[@]}" --show-bin-path)"
 mkdir -p "${OUTPUT_DIRECTORY}"
 OUTPUT_DIRECTORY="${OUTPUT_DIRECTORY:A}"
@@ -26,6 +27,7 @@ APP_BUNDLE="${STAGING_DIRECTORY}/Mode Runner.app"
 CONTENTS="${APP_BUNDLE}/Contents"
 mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Resources/ExampleWorkspace"
 install -m 755 "${BIN_DIRECTORY}/ModeRunner" "${CONTENTS}/MacOS/ModeRunner"
+install -m 755 "${BIN_DIRECTORY}/mode-runner" "${CONTENTS}/MacOS/mode-runner"
 install -m 644 Packaging/Info.plist "${CONTENTS}/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION%%-*}" "${CONTENTS}/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${CONTENTS}/Info.plist"
@@ -44,6 +46,7 @@ if [[ "${SIGNING_IDENTITY}" != - ]]; then
     [[ "${SIGNING_IDENTITY}" == 'Developer ID Application:'* ]] || { print -u2 'Use a Developer ID Application identity.'; exit 1; }
     SIGNING_ARGUMENTS+=(--options runtime --timestamp)
 fi
+codesign "${SIGNING_ARGUMENTS[@]}" "${CONTENTS}/MacOS/mode-runner"
 codesign "${SIGNING_ARGUMENTS[@]}" "${CONTENTS}/MacOS/ModeRunner"
 codesign "${SIGNING_ARGUMENTS[@]}" "${APP_BUNDLE}"
 codesign --verify --deep --strict "${APP_BUNDLE}"

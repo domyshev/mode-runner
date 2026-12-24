@@ -17,6 +17,7 @@ struct ScriptLog {
 
 struct ScriptRun: Identifiable {
     let id: String
+    let configurationURL: URL
     let tabID: String
     let batchID: String
     let buttonID: String
@@ -72,10 +73,28 @@ final class AppState: ObservableObject {
     private let relay: EventRelay
     private let supervisor: ProcessSupervisor
     private let preferences: UserDefaults
-    private var selectionPreferenceKey: String { "selectedConfiguration/\(configurationDirectory.standardizedFileURL.path)" }
+    private var selectionPreferenceKey: String { ConfigurationLoader.selectionPreferenceKey(for: configurationDirectory) }
     private var tabOrderKey: String { "projectTabOrder/\(configURL.standardizedFileURL.path)" }
     private var catalogTasks: [String: Task<Void, Never>] = [:]
     private var discoveryTask: Task<Void, Never>?
+    private var runtimeTask: Task<Void, Never>?
+    private var managedRuns: [String: ManagedDisplay] = [:]
+    private var ambiguousScripts: Set<ModeScriptKey> = []
+
+    private struct ManagedDisplay {
+        let runtime: ModeRuntime
+        let run: ManagedRun
+        var offset: Int64 = 0
+    }
+
+    private var runtime: ModeRuntime { runtime(for: configURL) }
+
+    private func runtime(for url: URL) -> ModeRuntime {
+        let path = ProcessInfo.processInfo.environment["MODE_RUNNER_TEST_EXECUTABLE"]
+        let executable = path.map { URL(fileURLWithPath: $0) } ?? Bundle.main.executableURL
+            ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        return ModeRuntime(configurationURL: url, executable: executable)
+    }
     @Published private(set) var discoveringProcesses = false
 
     init(requireStopConfirmation: Bool = true, configURL: URL? = nil, preferences: UserDefaults = .standard) {
@@ -84,11 +103,8 @@ final class AppState: ObservableObject {
         self.configurationDirectory = requested.deletingLastPathComponent()
         let files = ConfigurationLoader.configurations(in: configurationDirectory)
         self.configurationFiles = files
-        let key = "selectedConfiguration/\(configurationDirectory.standardizedFileURL.path)"
-        let saved = preferences.string(forKey: key).map { URL(fileURLWithPath: $0) }
-        if configURL == nil, ProcessInfo.processInfo.environment["MODE_RUNNER_CONFIG"] == nil,
-           let saved, files.contains(saved) {
-            self.configURL = saved
+        if configURL == nil {
+            self.configURL = ConfigurationLoader.selectedURL(defaults: preferences)
         } else if FileManager.default.fileExists(atPath: requested.path) {
             self.configURL = requested
         } else {
@@ -100,9 +116,19 @@ final class AppState: ObservableObject {
         supervisor = ProcessSupervisor { event in relay.receive(event) }
         relay.owner = self
         reload()
+        runtimeTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled, let self else { return }
+                self.refreshManagedProcesses()
+            }
+        }
     }
 
+    deinit { runtimeTask?.cancel() }
+
     var selectedTab: RunnerTab? { configuration?.tabs.first { $0.id == selectedTabID } }
+    private var configurationRuns: [ScriptRun] { runs.filter { $0.configurationURL == configURL } }
     var visibleScripts: [ScriptRun] {
         guard let selectedTab else { return [] }
         let context = selectedTabID.flatMap { viewedModes[$0] }
@@ -110,7 +136,7 @@ final class AppState: ObservableObject {
         let pinned = runs.filter {
             pinnedRuns[$0.id] == configURL.standardizedFileURL.path && projects.contains($0.tabID)
         }
-        let local = runs.filter { $0.tabID == selectedTabID && $0.contextModeID == context }
+        let local = configurationRuns.filter { $0.tabID == selectedTabID && $0.contextModeID == context }
         // A configured script owns one visible log; restarting replaces its displayed run.
         var seen = Set<String>()
         let latest = local.reversed().filter { seen.insert(processTabKey($0)).inserted }.reversed()
@@ -135,8 +161,12 @@ final class AppState: ObservableObject {
 
     func togglePin(_ id: String) {
         guard visibleScripts.contains(where: { $0.id == id }) else { return }
-        if isPinned(id) { pinnedRuns[id] = nil }
-        else { pinnedRuns[id] = configURL.standardizedFileURL.path }
+        let pinned = !isPinned(id)
+        if let display = managedRuns[id] {
+            do { try display.runtime.setPinned(pinned, run: display.run) }
+            catch { errorMessage = error.localizedDescription; return }
+        }
+        pinnedRuns[id] = pinned ? configURL.standardizedFileURL.path : nil
         selectVisibleOutput()
     }
 
@@ -226,60 +256,137 @@ final class AppState: ObservableObject {
         discoveryTask?.cancel()
         discoveringProcesses = true
         discoveryTask = Task { [weak self] in
-            let snapshot = await Task.detached { DiscoveredProcess.snapshot() }.value
-            guard !Task.isCancelled, let self, let configuration else { return }
-            defer { discoveringProcesses = false }
-            var adoptedTabs: Set<String> = []
-            for tab in configuration.tabs {
-                for mode in tab.buttons where mode.source == nil {
-                    let batchID = runs.last(where: {
-                        $0.tabID == tab.id && $0.buttonID == mode.id && !$0.isMenu &&
+            guard let self else { return }
+            defer { if !Task.isCancelled { discoveringProcesses = false } }
+            await syncExistingProcesses()
+        }
+    }
+
+    private func refreshManagedProcesses(includeBusy: Bool = false) {
+        for id in Array(managedRuns.keys) { refreshManagedRun(id) }
+        guard let configuration else { return }
+        let currentRuntime = runtime
+        guard let latest = try? currentRuntime.latestRuns().sorted(by: { $0.createdAt < $1.createdAt }) else { return }
+        let displayed = Set(managedRuns.values.map(\.run.id))
+        var selectedModes: [String: String] = [:]
+        for run in latest where !displayed.contains(run.id) && (includeBusy || !busyTabs.contains(run.key.projectID)) {
+            guard let tab = configuration.tabs.first(where: { $0.id == run.key.projectID }),
+                  let mode = tab.buttons.first(where: { $0.id == run.key.modeID }),
+                  let script = mode.scripts.first(where: { $0.id == run.key.scriptID }) else { continue }
+            let batchID = configurationRuns.last(where: { $0.tabID == tab.id && $0.buttonID == mode.id && !$0.isMenu })?.batchID
+            let id = reserve(script, button: mode, tab: tab, isMenu: false, batchID: batchID, selectOutput: false)
+            managedRuns[id] = ManagedDisplay(runtime: currentRuntime, run: run)
+            logs[id]?.configuredRunningLink = configuredLocalURL(for: script)
+            refreshManagedRun(id)
+            if logs[id]?.status?.isRunning == true { selectedModes[tab.id] = mode.id }
+        }
+        for (tabID, modeID) in selectedModes {
+            activeModes[tabID] = modeID
+            if !busyTabs.contains(tabID) { viewedModes[tabID] = modeID }
+        }
+        if !selectedModes.isEmpty { selectVisibleOutput() }
+    }
+
+    private func refreshManagedRun(_ id: String) {
+        guard var display = managedRuns[id], let current = logs[id] else { return }
+        if let output = try? display.runtime.output(of: display.run, since: display.offset),
+           !output.data.isEmpty {
+            logs[id]?.buffer.append(output.data)
+            display.offset = output.offset
+            managedRuns[id] = display
+        }
+        if let state = try? display.runtime.state(of: display.run), state.status != current.status {
+            receive(.status(runID: id, status: state.status))
+        }
+        if display.runtime.directory == runtime.directory {
+            let pinned = display.runtime.isPinned(display.run)
+            if pinned != isPinned(id) { pinnedRuns[id] = pinned ? configURL.standardizedFileURL.path : nil }
+        }
+    }
+
+    private func syncExistingProcesses() async {
+        let url = configURL
+        guard let configuration else { return }
+        refreshManagedProcesses(includeBusy: true)
+        let currentRuntime = runtime
+        let managed = (try? currentRuntime.latestRuns()) ?? []
+        let owned = Set(managed.compactMap { try? currentRuntime.state(of: $0).identity })
+        let menu = Set(runs.filter(\.isMenu).compactMap { run -> ProcessIdentity? in
+            guard case let .running(pid) = logs[run.id]?.status else { return nil }
+            return ProcessIdentity.read(pid: pid)
+        })
+        let snapshot = configuration.canDiscoverProcesses ? await Task.detached { DiscoveredProcess.snapshot() }.value : []
+        guard !Task.isCancelled, url == configURL else { return }
+        let discovery = ModeDiscovery.discover(in: configuration, snapshot: snapshot, excluding: owned.union(menu))
+        ambiguousScripts = discovery.ambiguous
+        var adoptedTabs: Set<String> = []
+        for tab in configuration.tabs {
+            for mode in tab.buttons where mode.source == nil {
+                let batchID = configurationRuns.last(where: {
+                    $0.tabID == tab.id && $0.buttonID == mode.id && !$0.isMenu &&
+                    logs[$0.id]?.status?.isRunning == true
+                })?.batchID ?? UUID().uuidString
+                for script in mode.scripts {
+                    guard !Task.isCancelled else { return }
+                    guard !configurationRuns.contains(where: {
+                        $0.tabID == tab.id && $0.buttonID == mode.id && $0.script.id == script.id &&
                         logs[$0.id]?.status?.isRunning == true
-                    })?.batchID ?? UUID().uuidString
-                    for script in mode.scripts {
-                        guard !Task.isCancelled else { return }
-                        guard !runs.contains(where: {
-                            $0.tabID == tab.id && $0.buttonID == mode.id && $0.script.id == script.id &&
-                            logs[$0.id]?.status?.isRunning == true
-                        }) else { continue }
-                        let candidates = ProcessDiscovery.roots(matching: script, in: snapshot)
-                        // Ambiguous matches must not give Stop control over an arbitrary process.
-                        guard candidates.count == 1, let process = candidates.first else { continue }
+                    }) else { continue }
+                    let key = ModeScriptKey(projectID: tab.id, modeID: mode.id, scriptID: script.id)
+                    guard let process = discovery.matches[key] else { continue }
+                    let id = reserve(script, button: mode, tab: tab, isMenu: false,
+                                     batchID: batchID, selectOutput: false)
+                    if await supervisor.adopt(runID: id, process: process) {
+                        logs[id]?.status = .running(pid: process.identity.pid)
+                        logs[id]?.configuredRunningLink = configuredLocalURL(for: script)
+                        logs[id]?.hasDetectionMessage = true
+                        logs[id]?.buffer.append(Data(existingProcessMessage(script: script, location: process.cwd).utf8))
+                        adoptedTabs.insert(tab.id)
+                    } else {
+                        runs.removeAll { $0.id == id }
+                        logs[id] = nil
+                    }
+                }
+                if configurationRuns.contains(where: {
+                    $0.tabID == tab.id && $0.buttonID == mode.id && !$0.isMenu &&
+                    logs[$0.id]?.status?.isRunning == true
+                }) {
+                    for script in mode.scripts where !configurationRuns.contains(where: {
+                        $0.tabID == tab.id && $0.buttonID == mode.id && !$0.isMenu && $0.script.id == script.id
+                    }) {
                         let id = reserve(script, button: mode, tab: tab, isMenu: false,
                                          batchID: batchID, selectOutput: false)
-                        if await supervisor.adopt(runID: id, process: process) {
-                            logs[id]?.status = .running(pid: process.identity.pid)
-                            logs[id]?.configuredRunningLink = configuredLocalURL(for: script)
-                            logs[id]?.hasDetectionMessage = true
-                            logs[id]?.buffer.append(Data(existingProcessMessage(script: script, location: process.cwd).utf8))
-                            adoptedTabs.insert(tab.id)
-                        } else {
-                            runs.removeAll { $0.id == id }
-                            logs[id] = nil
-                        }
-                    }
-                    // Restore stopped commands alongside any discovered processes in this mode.
-                    if runs.contains(where: {
-                        $0.tabID == tab.id && $0.buttonID == mode.id && !$0.isMenu &&
-                        logs[$0.id]?.status?.isRunning == true
-                    }) {
-                        for script in mode.scripts where !runs.contains(where: {
-                            $0.tabID == tab.id && $0.buttonID == mode.id && !$0.isMenu && $0.script.id == script.id
-                        }) {
-                            let id = reserve(script, button: mode, tab: tab, isMenu: false,
-                                             batchID: batchID, selectOutput: false)
-                            logs[id]?.status = .notRunning
-                        }
+                        logs[id]?.status = .notRunning
                     }
                 }
             }
-            for tab in configuration.tabs where adoptedTabs.contains(tab.id) {
-                if let mode = runningMode(in: tab) {
-                    activeModes[tab.id] = mode.id
-                    viewedModes[tab.id] = mode.id
-                }
+        }
+        for tab in configuration.tabs where adoptedTabs.contains(tab.id) {
+            if let mode = runningMode(in: tab) {
+                activeModes[tab.id] = mode.id
+                viewedModes[tab.id] = mode.id
             }
-            selectVisibleOutput()
+        }
+        selectVisibleOutput()
+    }
+
+    private func lockForMutation(projectID: String, configurationURL url: URL) async -> ModeRuntimeLock? {
+        await discoveryTask?.value
+        guard url == configURL else { return nil }
+        do {
+            let lock = try await runtime(for: url).lock()
+            guard url == configURL else { lock.unlock(); return nil }
+            await syncExistingProcesses()
+            guard url == configURL else { lock.unlock(); return nil }
+            if let conflict = ambiguousScripts.first(where: { $0.projectID == projectID }) {
+                lock.unlock()
+                errorMessage = "Ambiguous process ownership for '\(conflict.modeID)/\(conflict.scriptID)'."
+                return nil
+            }
+            return lock
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
         }
     }
 
@@ -303,7 +410,7 @@ final class AppState: ObservableObject {
 
     func activity(_ button: RunnerMode, in tab: RunnerTab) -> ButtonActivity {
         if transitioningModes[tab.id]?.contains(button.id) == true { return .transitioning }
-        let history = runs.filter { $0.tabID == tab.id && $0.buttonID == button.id }
+        let history = configurationRuns.filter { $0.tabID == tab.id && $0.buttonID == button.id }
         let relevant = button.source != nil ? history : history.filter { $0.batchID == history.last?.batchID }
         if relevant.contains(where: { isTransitioning(logs[$0.id]?.status) }) { return .transitioning }
         let running = relevant.filter { if case .running = logs[$0.id]?.status { return true }; return false }
@@ -347,7 +454,7 @@ final class AppState: ObservableObject {
 
     func runningMode(in tab: RunnerTab) -> RunnerMode? {
         let liveModes = tab.buttons.filter { mode in
-            mode.source == nil && runs.contains {
+            mode.source == nil && configurationRuns.contains {
                 $0.tabID == tab.id && !$0.isMenu && $0.buttonID == mode.id && logs[$0.id]?.status?.isRunning == true
             }
         }
@@ -355,8 +462,7 @@ final class AppState: ObservableObject {
     }
 
     func startMode(_ mode: RunnerMode, in tab: RunnerTab) {
-        guard runningMode(in: tab)?.id != mode.id else { return }
-        guard !busyTabs.contains(tab.id) else { return }
+        guard runningMode(in: tab)?.id != mode.id, !busyTabs.contains(tab.id) else { return }
         selectMode(mode, in: tab)
         transition(mode, in: tab, startAfterStop: true, skipIfAlreadyRunning: true)
     }
@@ -372,7 +478,8 @@ final class AppState: ObservableObject {
     }
 
     func toggle(_ mode: RunnerMode, in tab: RunnerTab) {
-        transition(mode, in: tab, startAfterStop: runningMode(in: tab)?.id != mode.id)
+        let starting = runningMode(in: tab)?.id != mode.id
+        transition(mode, in: tab, startAfterStop: starting, skipIfAlreadyRunning: starting)
     }
 
     private func transition(_ mode: RunnerMode, in tab: RunnerTab, startAfterStop: Bool, skipIfAlreadyRunning: Bool = false,
@@ -380,7 +487,8 @@ final class AppState: ObservableObject {
         guard !busyTabs.contains(tab.id) else { return }
         busyTabs.insert(tab.id)
         modeActions[tab.id] = action ?? (startAfterStop ? .start : .stop)
-        let live = runs.filter { $0.tabID == tab.id && !$0.isMenu && logs[$0.id]?.status?.isRunning == true }
+        let url = configURL
+        let live = liveModeRuns(in: tab.id)
         transitioningModes[tab.id] = live.isEmpty ? [mode.id] : Set(live.map(\.buttonID))
         Task {
             defer {
@@ -388,8 +496,9 @@ final class AppState: ObservableObject {
                 modeActions[tab.id] = nil
                 busyTabs.remove(tab.id)
             }
-            await discoveryTask?.value
-            let live = runs.filter { $0.tabID == tab.id && !$0.isMenu && logs[$0.id]?.status?.isRunning == true }
+            guard var lock = await lockForMutation(projectID: tab.id, configurationURL: url) else { return }
+            defer { lock.unlock() }
+            let live = liveModeRuns(in: tab.id)
             // Starting an already discovered mode must not duplicate or restart its processes.
             if skipIfAlreadyRunning, !live.isEmpty, live.allSatisfy({ $0.buttonID == mode.id }) {
                 viewedModes[tab.id] = mode.id
@@ -410,9 +519,12 @@ final class AppState: ObservableObject {
             let stopping = live.filter { run in
                 switching ? !isPinned(run.id) : run.buttonID == mode.id
             }
-            if switching, stopping.contains(where: { $0.buttonID != mode.id }) {
+            if requireStopConfirmation, switching, stopping.contains(where: { $0.buttonID != mode.id }) {
+                lock.unlock()
                 guard await confirmStopping(stopping),
-                      !stopping.contains(where: { isPinned($0.id) }) else { return }
+                      let renewed = await lockForMutation(projectID: tab.id, configurationURL: url) else { return }
+                lock = renewed
+                guard usesSameProcesses(live, in: tab.id), !stopping.contains(where: { isPinned($0.id) }) else { return }
                 if let warning = pinnedPortConflict(scriptsToStart) {
                     errorMessage = warning
                     return
@@ -420,7 +532,7 @@ final class AppState: ObservableObject {
             }
             let stoppingModes: Set<String> = stopping.isEmpty ? [mode.id] : Set(stopping.map(\.buttonID))
             if transitioningModes[tab.id] != stoppingModes { transitioningModes[tab.id] = stoppingModes }
-            for run in stopping { await stop(run.id) }
+            await stopUnderLock(stopping.map(\.id))
             for _ in 0..<100 where stopping.contains(where: { logs[$0.id]?.status?.isRunning == true }) {
                 try? await Task.sleep(for: .milliseconds(20))
             }
@@ -428,6 +540,7 @@ final class AppState: ObservableObject {
                 errorMessage = "The previous mode is still stopping. Stop its processes before starting another mode."
                 return
             }
+            guard url == configURL else { return }
             if !startAfterStop {
                 activeModes[tab.id] = nil
             } else {
@@ -437,6 +550,7 @@ final class AppState: ObservableObject {
                 activeModes[tab.id] = mode.id
                 let batchID = UUID().uuidString
                 for (index, script) in scriptsToStart.enumerated() {
+                    guard url == configURL else { return }
                     await start(script, button: mode, tab: tab, batchID: batchID, selectOutput: index == 0)
                 }
                 // Keep all mode buttons locked until the relay reports startup completion.
@@ -445,6 +559,19 @@ final class AppState: ObservableObject {
                 }
             }
         }
+    }
+
+    private func liveModeRuns(in tabID: String) -> [ScriptRun] {
+        configurationRuns.filter { $0.tabID == tabID && !$0.isMenu && logs[$0.id]?.status?.isRunning == true }
+    }
+
+    private func usesSameProcesses(_ before: [ScriptRun], in tabID: String, excluding id: String? = nil) -> Bool {
+        let current = liveModeRuns(in: tabID).filter { $0.id != id }
+        guard Set(current.map(\.id)) == Set(before.map(\.id)) else {
+            errorMessage = "Running processes changed while confirmation was open. Try again."
+            return false
+        }
+        return true
     }
 
     private func pinnedPortConflict(_ scripts: [RunnerScript], excluding: Set<String> = []) -> String? {
@@ -496,10 +623,10 @@ final class AppState: ObservableObject {
 
     private func reserve(_ script: RunnerScript, button: RunnerMode, tab: RunnerTab, isMenu: Bool, batchID: String? = nil, selectOutput: Bool = true) -> String {
         let id = UUID().uuidString
-        runs.append(ScriptRun(id: id, tabID: tab.id, batchID: batchID ?? id, buttonID: button.id, script: script, policy: button.onDeactivate, isMenu: isMenu, isSeed: isMenu && button.source?.type != .packageScripts, contextModeID: isMenu ? viewedModes[tab.id] : button.id))
+        runs.append(ScriptRun(id: id, configurationURL: configURL, tabID: tab.id, batchID: batchID ?? id, buttonID: button.id, script: script, policy: button.onDeactivate, isMenu: isMenu, isSeed: isMenu && button.source?.type != .packageScripts, contextModeID: isMenu ? viewedModes[tab.id] : button.id))
         logs[id] = ScriptLog(status: .starting)
         if !isMenu {
-            let previousPins = runs.filter {
+            let previousPins = configurationRuns.filter {
                 $0.id != id && !$0.isMenu && $0.tabID == tab.id && $0.buttonID == button.id &&
                 $0.script.id == script.id && isPinned($0.id)
             }.map(\.id)
@@ -520,16 +647,48 @@ final class AppState: ObservableObject {
     }
 
     private func execute(_ id: String, script: RunnerScript) async {
-        do { try await supervisor.start(runID: id, spec: script.launchSpec()) }
-        catch { logs[id]?.status = .failed(message: error.localizedDescription) }
+        do {
+            if let run = runs.first(where: { $0.id == id }), !run.isMenu {
+                let currentRuntime = runtime(for: run.configurationURL)
+                let key = ModeScriptKey(projectID: run.tabID, modeID: run.buttonID, scriptID: script.id)
+                // A restart reuses the GUI row. Poll only its new generation once it is registered.
+                managedRuns[id] = nil
+                let managed = try await currentRuntime.start(key: key, script: script, policy: run.policy)
+                managedRuns[id] = ManagedDisplay(runtime: currentRuntime, run: managed)
+                if isPinned(id) { try currentRuntime.setPinned(true, run: managed) }
+                logs[id]?.configuredRunningLink = configuredLocalURL(for: script)
+                refreshManagedRun(id)
+            } else {
+                try await supervisor.start(runID: id, spec: script.launchSpec())
+            }
+        } catch { logs[id]?.status = .failed(message: error.localizedDescription) }
     }
 
     func stop(_ id: String) async {
+        do {
+            let lock = try await (managedRuns[id]?.runtime ?? runtime).lock()
+            defer { lock.unlock() }
+            await stopUnderLock(id)
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func stopUnderLock(_ ids: [String], overridePolicy: DeactivationPolicy? = nil) async {
+        await withTaskGroup(of: Void.self) { group in
+            for id in ids { group.addTask { await self.stopUnderLock(id, overridePolicy: overridePolicy) } }
+        }
+    }
+
+    private func stopUnderLock(_ id: String, overridePolicy: DeactivationPolicy? = nil) async {
         guard let index = runs.firstIndex(where: { $0.id == id }), logs[id]?.status?.isRunning == true else { return }
         runs[index].requestedStop = true
-        let configured = runs[index].policy
-        let policy = configured.sigint || configured.sigkill ? configured : .init(sigint: true, sigkill: true, timeout: .seconds(2))
-        await supervisor.stop(runID: id, policy: policy)
+        let policy = (overridePolicy ?? runs[index].policy).effectiveForStop
+        if let display = managedRuns[id] {
+            do { try await display.runtime.stop(display.run, policy: policy) }
+            catch { errorMessage = error.localizedDescription }
+            refreshManagedRun(id)
+        } else {
+            await supervisor.stop(runID: id, policy: policy)
+        }
     }
 
     func stopSelected() {
@@ -571,10 +730,11 @@ final class AppState: ObservableObject {
         !runs.contains { other in
             guard other.id != run.id, logs[other.id]?.status?.isRunning == true else { return false }
             if run.isSeed && other.isSeed && other.script.cwd == run.script.cwd { return true }
-            guard other.tabID == run.tabID else { return false }
+            guard other.configurationURL == run.configurationURL, other.tabID == run.tabID else { return false }
             // Other modes are stopped during an individual start, except pinned runs.
             if !run.isMenu && !other.isMenu && other.buttonID != run.buttonID { return false }
-            return other.buttonID == run.buttonID && other.script == run.script
+            return other.buttonID == run.buttonID &&
+                (run.isMenu ? other.script == run.script : other.script.id == run.script.id)
         }
     }
 
@@ -598,7 +758,11 @@ final class AppState: ObservableObject {
                 startingRuns.remove(run.id)
                 busyTabs.remove(run.tabID)
             }
-            await discoveryTask?.value
+            guard var lock = await lockForMutation(projectID: run.tabID, configurationURL: run.configurationURL) else {
+                logs[run.id] = previousLog
+                return
+            }
+            defer { lock.unlock() }
             guard canStart(run) else {
                 logs[run.id] = previousLog
                 return
@@ -610,22 +774,31 @@ final class AppState: ObservableObject {
             }
             errorMessage = nil
             let targetPort = configuredLocalURL(for: run.script)?.port
-            let stopping = run.isMenu ? [] : runs.filter {
-                $0.tabID == run.tabID && !$0.isMenu && $0.buttonID != run.buttonID &&
-                    !isPinned($0.id) && logs[$0.id]?.status?.isRunning == true &&
+            let live = liveModeRuns(in: run.tabID).filter { $0.id != run.id }
+            let stopping = run.isMenu ? [] : live.filter {
+                $0.buttonID != run.buttonID && !isPinned($0.id) &&
                     (targetPort == nil || configuredLocalURL(for: $0.script)?.port == targetPort)
             }
-            guard await confirmStopping(stopping, port: targetPort),
-                  !stopping.contains(where: { isPinned($0.id) }) else {
-                logs[run.id] = previousLog
-                return
+            if requireStopConfirmation, !stopping.isEmpty {
+                lock.unlock()
+                guard await confirmStopping(stopping, port: targetPort),
+                      let renewed = await lockForMutation(projectID: run.tabID, configurationURL: run.configurationURL) else {
+                    logs[run.id] = previousLog
+                    return
+                }
+                lock = renewed
+                guard usesSameProcesses(live, in: run.tabID, excluding: run.id),
+                      canStart(run), !stopping.contains(where: { isPinned($0.id) }) else {
+                    logs[run.id] = previousLog
+                    return
+                }
             }
             if let warning = pinnedPortConflict([run.script], excluding: [run.id]) {
                 logs[run.id] = previousLog
                 errorMessage = warning
                 return
             }
-            for previous in stopping { await stop(previous.id) }
+            await stopUnderLock(stopping.map(\.id))
             for _ in 0..<100 where stopping.contains(where: { logs[$0.id]?.status?.isRunning == true }) {
                 try? await Task.sleep(for: .milliseconds(20))
             }
@@ -636,7 +809,7 @@ final class AppState: ObservableObject {
             }
             guard let index = runs.firstIndex(where: { $0.id == run.id }) else { return }
             runs[index].requestedStop = false
-            if !run.isMenu { activeModes[run.tabID] = run.buttonID }
+            if !run.isMenu, run.configurationURL == configURL { activeModes[run.tabID] = run.buttonID }
             await execute(run.id, script: run.script)
             while logs[run.id]?.status == .starting {
                 try? await Task.sleep(for: .milliseconds(20))
@@ -660,7 +833,10 @@ final class AppState: ObservableObject {
                 restartingRuns.remove(run.id)
                 busyTabs.remove(run.tabID)
             }
-            await stop(run.id)
+            guard let lock = await lockForMutation(projectID: run.tabID, configurationURL: run.configurationURL) else { return }
+            defer { lock.unlock() }
+            guard case .running = logs[run.id]?.status else { return }
+            await stopUnderLock(run.id)
             // Exit events arrive through the relay after the supervisor releases the process.
             for _ in 0..<100 where logs[run.id]?.status?.isRunning == true {
                 try? await Task.sleep(for: .milliseconds(20))
@@ -672,7 +848,7 @@ final class AppState: ObservableObject {
             }
             runs[index].requestedStop = false
             logs[run.id] = ScriptLog(status: .starting)
-            if !run.isMenu { activeModes[run.tabID] = run.buttonID }
+            if !run.isMenu, run.configurationURL == configURL { activeModes[run.tabID] = run.buttonID }
             await execute(run.id, script: run.script)
             while logs[run.id]?.status == .starting {
                 try? await Task.sleep(for: .milliseconds(20))
@@ -691,6 +867,7 @@ final class AppState: ObservableObject {
         pinnedRuns[id] = nil
         runs.removeAll { $0.id == id }
         logs[id] = nil
+        managedRuns[id] = nil
         selectVisibleOutput()
     }
 
@@ -700,6 +877,7 @@ final class AppState: ObservableObject {
     }
 
     func clearLog(_ id: String) {
+        refreshManagedRun(id)
         logs[id]?.buffer.removeAll()
     }
 
@@ -707,8 +885,17 @@ final class AppState: ObservableObject {
         resolveStopConfirmation(false)
         discoveryTask?.cancel()
         await discoveryTask?.value
+        runtimeTask?.cancel()
+        refreshManagedProcesses()
         for task in catalogTasks.values { task.cancel() }
         let tasks = Array(catalogTasks.values)
+        let policy = DeactivationPolicy(sigint: true, sigkill: true, timeout: .seconds(2))
+        for displays in Dictionary(grouping: managedRuns.keys, by: { managedRuns[$0]?.runtime.directory }).values {
+            guard let first = displays.first, let runtime = managedRuns[first]?.runtime,
+                  let lock = try? await runtime.lock() else { continue }
+            defer { lock.unlock() }
+            await stopUnderLock(displays, overridePolicy: policy)
+        }
         await supervisor.stopAll()
         for task in tasks { await task.value }
     }
@@ -721,6 +908,7 @@ final class AppState: ObservableObject {
         let tasks = Array(catalogTasks.values)
         try await supervisor.preserveOutput(executablePath: executablePath)
         for task in tasks { await task.value }
+        runtimeTask?.cancel()
     }
 
     private func selectVisibleOutput() {
@@ -752,8 +940,9 @@ final class AppState: ObservableObject {
         case let .status(id, status):
             guard logs[id] != nil else { return }
             logs[id]?.status = status
-            if !status.isRunning, let run = runs.first(where: { $0.id == id }), !run.isMenu,
-               !runs.contains(where: { $0.tabID == run.tabID && !$0.isMenu && logs[$0.id]?.status?.isRunning == true }) {
+            if !status.isRunning, let run = runs.first(where: { $0.id == id }),
+               !run.isMenu, run.configurationURL == configURL,
+               !configurationRuns.contains(where: { $0.tabID == run.tabID && !$0.isMenu && logs[$0.id]?.status?.isRunning == true }) {
                 activeModes[run.tabID] = nil
             }
         }
@@ -783,25 +972,6 @@ func existingProcessMessage(script: RunnerScript, location: String, detectedAt: 
     Live output and earlier logs are unavailable because this instance does not own its stdout/stderr.
 
     """
-}
-
-func configuredLocalURL(for script: RunnerScript) -> URL? {
-    // Existing configurations annotate script titles with explicit ports, e.g. "Dev · :3010".
-    let titlePattern = #"(?:^|[\s·•])p?:\s*([0-9]{1,5})(?=$|[\s·•])"#
-    let argumentPattern = #"(?:^|\s)--port(?:=|\s+)([0-9]{1,5})(?=$|\s)"#
-    func port(in text: String, pattern: String) -> Int? {
-        guard let expression = try? NSRegularExpression(pattern: pattern),
-              let match = expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text), let value = Int(text[range]),
-              (1...65535).contains(value) else { return nil }
-        return value
-    }
-    let titlePort = port(in: script.title, pattern: titlePattern) ??
-        port(in: script.title, pattern: #"[·•]\s*([0-9]{1,5})\s*$"#)
-    let commandPort = port(in: script.command ?? script.arguments.joined(separator: " "), pattern: argumentPattern)
-    let environmentPort = script.environment["PORT"].flatMap(Int.init).flatMap { (1...65535).contains($0) ? $0 : nil }
-    guard let value = titlePort ?? commandPort ?? environmentPort else { return nil }
-    return URL(string: "http://localhost:\(value)/")
 }
 
 // One stream preserves event ordering across output and exit notifications.

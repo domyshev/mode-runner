@@ -42,6 +42,22 @@ public struct ConfigurationLoader: Sendable {
         }.map(\.url)
     }
 
+    public static func selectionPreferenceKey(for directory: URL) -> String {
+        "selectedConfiguration/\(directory.standardizedFileURL.path)"
+    }
+
+    public static func selectedURL(defaults: UserDefaults, environment: [String: String] = ProcessInfo.processInfo.environment,
+                                   homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        let requested = defaultURL(environment: environment, homeDirectory: homeDirectory)
+        if let configured = environment["MODE_RUNNER_CONFIG"], !configured.isEmpty { return requested }
+        let directory = requested.deletingLastPathComponent()
+        let files = configurations(in: directory)
+        if let path = defaults.string(forKey: selectionPreferenceKey(for: directory)),
+           let match = files.first(where: { $0.path == path }) { return match }
+        if FileManager.default.fileExists(atPath: requested.path) { return requested }
+        return files.first ?? requested
+    }
+
     private static func sortOrder(for url: URL) -> Int? {
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         // Invalid files remain selectable so their load error can be shown.

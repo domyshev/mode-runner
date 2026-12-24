@@ -15,6 +15,7 @@ hdiutil attach -readonly -nobrowse -mountpoint "${MOUNT_DIRECTORY}" "${DISK_IMAG
 ATTACHED=1
 # Catch any packaging metadata changes that would invalidate the signed app.
 codesign --verify --deep --strict "${MOUNT_DIRECTORY}/Mode Runner.app"
+[[ -x "${MOUNT_DIRECTORY}/Mode Runner.app/Contents/MacOS/mode-runner" ]]
 [[ -L "${MOUNT_DIRECTORY}/Applications" && "$(readlink "${MOUNT_DIRECTORY}/Applications")" == /Applications ]]
 [[ -s "${MOUNT_DIRECTORY}/.DS_Store" && -s "${MOUNT_DIRECTORY}/.background.tiff" ]]
 [[ -f "${MOUNT_DIRECTORY}/Read Me.txt" ]]

@@ -62,7 +62,7 @@ After saving the file, choose **Reload configuration** in the top-right menu. Ho
 - Hover a process tab to show its mode, command, and port in a popover below the tab. Move into the popover to use the same **Start**, **Reload**, **Stop**, and **Clear** controls as the output toolbar. These actions control the hovered process without changing the selected log.
 - **Clear** clears the selected output. Configured mode command tabs stay available even after stopping or completing. Only completed command-menu and seed log tabs have a close control.
 - Click HTTP or HTTPS links in output to open them in your default browser. A running process's latest detected URL also appears below its status.
-- Output is kept in memory and bounded: up to 5 MB per process and 100 MB shared across logs. Older output may be discarded; logs are not restored after quitting.
+- Visible output is bounded to 5 MB per process and 100 MB across logs. Mode Runner restores the most recent managed log for each configured script when the application reopens.
 
 ## Command menus
 
@@ -88,9 +88,9 @@ The top-right menu also opens when you right-click the app icon in the menu bar.
 
 Quit and Quit&Start ask for confirmation. **Terminate processes** is unchecked by default, so commands keep running. Check it to stop managed processes before the app exits. Quit&Start opens a replacement app instance. Check **Remember choice** and confirm to skip future confirmations for both actions and reuse your process choice. Cancel does not save the choice. Open **Settings...** to enable confirmation again or change whether processes are terminated.
 
-At startup and configuration reload, Mode Runner detects matching mode processes owned by your user, using their exact commands and explicit working directories. It can manage processes left by an earlier instance or started in Terminal. Ambiguous matches are left unmanaged. Keep server commands in the foreground so the app can track them.
+Mode Runner shares configured mode processes and their logs with the bundled terminal CLI. The CLI works while the menu bar app is closed. At startup and configuration reload, the app also detects external processes owned by your user using their exact commands and explicit working directories. Ambiguous matches are left unmanaged. Keep server commands in the foreground so Mode Runner can track them.
 
-Existing processes display a detection message instead of captured output: their previous logs and eventual exit codes are unavailable. A configured port in the title, `--port` argument, or `PORT` environment variable can provide a localhost shortcut.
+External processes display a detection message because their previous logs and eventual exit codes are unavailable. A configured port in the title, `--port` argument, or `PORT` environment variable can provide a localhost shortcut.
 
 ## Troubleshooting and installation
 
@@ -111,7 +111,7 @@ sort_order: 10
 tabs: []
 ```
 
-Use the pin button on a process log tab to keep it visible when switching projects or modes. Pinning preserves the project's process tab order. Pinned tabs from other projects appear after the current project's tabs and include their project's name. Selecting a pinned tab shows its log, and its Start, Stop, and Reload controls operate on the original process. Unpinning restores normal project visibility. Pins last for the current app session and are scoped to the selected configuration. Restarting a configured command carries its pin to the new run, and pinned completed logs are protected from automatic history cleanup. Closing a completed log manually removes its pin.
+Use the pin button on a process log tab to keep it visible when switching projects or modes. Pinning preserves the project's process tab order. Pinned tabs from other projects appear after the current project's tabs and include their project's name. Selecting a pinned tab shows its log, and its Start, Stop, and Reload controls operate on the original process. Unpinning restores normal project visibility. Pins are scoped to the selected configuration. Managed mode pins are shared with the CLI and restored with the run. Restarting a configured command carries its pin to the new run, and pinned completed logs are protected from automatic history cleanup. Closing a completed log manually removes its pin.
 
 Pinned processes keep running when starting another mode. A conflicting port in a pinned process blocks the entire launch before any processes are stopped; the warning identifies the port, process, and original project. Explicit Stop and Reload actions still control pinned processes. Returning to a mode reuses its running pinned commands.
 

@@ -14,6 +14,10 @@ public struct RunnerConfiguration: Codable, Equatable, Sendable {
         self.sortOrder = sortOrder
     }
 
+    public var canDiscoverProcesses: Bool {
+        tabs.contains { tab in tab.buttons.contains { $0.scripts.contains { $0.cwd != nil } } }
+    }
+
     public func validated(fileManager: FileManager = .default) throws -> RunnerConfiguration {
         try validateUnique(tabs.map(\.id), kind: "tab")
         for tab in tabs {
@@ -168,6 +172,11 @@ public struct DurationValue: Codable, Equatable, Sendable {
         self.seconds = seconds
     }
 
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(seconds)
+    }
+
     public init(from decoder: Decoder) throws {
         let value = try decoder.singleValueContainer()
         if let number = try? value.decode(Double.self) {
@@ -205,9 +214,11 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
     public let shell: String?
     public let cwd: String?
     public let environment: [String: String]
+    public let readyURL: String?
 
     enum CodingKeys: String, CodingKey {
         case id, title, executable, arguments, command, shell, cwd, environment
+        case readyURL = "ready_url"
     }
 
     public init(from decoder: Decoder) throws {
@@ -220,6 +231,7 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
         shell = try container.decodeIfPresent(String.self, forKey: .shell)
         cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
         environment = try container.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
+        readyURL = try container.decodeIfPresent(String.self, forKey: .readyURL)
     }
 
     public init(
@@ -230,7 +242,8 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
         command: String? = nil,
         shell: String? = nil,
         cwd: String? = nil,
-        environment: [String: String] = [:]
+        environment: [String: String] = [:],
+        readyURL: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -240,6 +253,7 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
         self.shell = shell
         self.cwd = cwd
         self.environment = environment
+        self.readyURL = readyURL
     }
 
     public var displayCommand: String {
@@ -259,6 +273,13 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
     }
 
     fileprivate func validate(fileManager: FileManager) throws {
+        if let readyURL {
+            guard let url = URL(string: readyURL), ["http", "https"].contains(url.scheme?.lowercased()),
+                  let host = url.host, !host.isEmpty, url.user == nil, url.password == nil, url.fragment == nil else {
+                throw ConfigurationError.invalidScript(id: id,
+                    reason: "ready_url must be an absolute HTTP(S) URL without credentials or a fragment")
+            }
+        }
         let hasExecutable = !(executable?.isEmpty ?? true)
         let hasCommand = !(command?.isEmpty ?? true)
         guard hasExecutable != hasCommand else {
@@ -289,7 +310,8 @@ public struct RunnerScript: Codable, Equatable, Identifiable, Sendable {
             command: command,
             shell: shell,
             cwd: baseDirectory.appending(path: cwd).standardizedFileURL.path,
-            environment: environment
+            environment: environment,
+            readyURL: readyURL
         )
     }
 }

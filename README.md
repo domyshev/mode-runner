@@ -105,6 +105,13 @@ The [user guide](Sources/ModeRunnerApp/Resources/Usage.md) covers modes, command
 menus, seeds, pins, and process recovery. It is also available offline from the
 app’s **Documentation** menu.
 
+## Terminal and automation
+
+Use the bundled `mode-runner` CLI to list projects, start a mode, wait for
+service readiness, read logs, restart, or stop. It uses the same YAML and
+running processes as the menu bar app and works while the app is closed.
+See the [CLI guide](docs/cli.md) for setup, commands, and the JSON contract.
+
 ## Why I built Mode Runner
 
 Mode Runner grew out of my years of working as a frontend developer.
@@ -159,20 +166,19 @@ Third-party components retain their own licenses; see [notices](THIRD_PARTY_NOTI
   confirmation or change the saved process choice.
   If exit hangs for six seconds, an independent watchdog forces the app to quit;
   Quit&Start then launches a replacement instance.
-- At startup and configuration reload, the app discovers existing mode processes
-  owned by the current user using their exact command and working directory. This
-  includes processes left by a previous app instance and matching terminal commands.
-  The detected mode is selected, its project tab gains a running indicator, and
-  Stop/Restart become available without launching duplicate processes.
+- The app restores mode processes and logs from the shared CLI and GUI registry.
+  At startup and configuration reload, it also discovers matching external
+  processes owned by the current user using their exact command and working
+  directory. Stop and Restart operate on the existing processes.
 - Detection requires an explicit `cwd`. Ambiguous matches are left unmanaged;
   a listening port alone does not establish which configured mode owns a process.
   Common Yarn commands also match Node-based Yarn wrappers. Complex shell commands
   match only while their exact shell invocation remains visible.
 - Stop checks PID and process start time before signalling an adopted process and
   its descendants. It does not signal the terminal's entire process group.
-- Processes left running continue independently. Their output is drained after exit.
-  An adopted process shows an explanation instead of restored logs: existing stdout
-  and stderr are not captured, and its eventual exit code is unavailable.
+- Processes left running continue independently. A worker captures output for
+  each managed mode script. An adopted external process shows an explanation
+  because its output and eventual exit code are unavailable.
 - The app keeps at most 5 MB of output per process in memory.
 
 ## Command menus and logs
@@ -206,11 +212,10 @@ terminal hyperlink control sequences are removed from the displayed text.
 Mode and menu buttons use the same compact height and a neutral border. Menu
 buttons size to their label; longer command titles appear only in the open menu.
 Play is green and Stop is red. A spinner indicates starting or stopping; process
-status and failures remain visible in the selected log. This tracks foreground
-processes launched by the app and discovered foreground mode processes, rather
-than HTTP readiness or detached daemons. Commands that launch a server should keep it in the foreground. Existing
-mode buttons remain mutually exclusive within a project tab; menu commands run
-independently.
+status and failures remain visible in the selected log. The status line tracks the foreground process. The CLI can also check HTTP
+readiness for scripts with a configured endpoint. Keep server commands in the
+foreground. Mode buttons remain mutually exclusive within a project tab, with
+exceptions for pinned processes. Menu commands run independently.
 
 ### package.json scripts
 
@@ -316,7 +321,7 @@ sort_order: 10
 tabs: []
 ```
 
-Use the pin button on a process log tab to keep it visible when switching projects or modes. Pinning preserves the project's process tab order. Pinned tabs from other projects appear after the current project's tabs and include their project's name. Selecting a pinned tab shows its log, and its Start, Stop, and Reload controls operate on the original process. Unpinning restores normal project visibility. Pins last for the current app session and are scoped to the selected configuration. Restarting a configured command carries its pin to the new run, and pinned completed logs are protected from automatic history cleanup. Closing a completed log manually removes its pin.
+Use the pin button on a process log tab to keep it visible when switching projects or modes. Pinning preserves the project's process tab order. Pinned tabs from other projects appear after the current project's tabs and include their project's name. Selecting a pinned tab shows its log, and its Start, Stop, and Reload controls operate on the original process. Unpinning restores normal project visibility. Pins are scoped to the selected configuration. Managed mode pins are shared with the CLI and restored with the run. Restarting a configured command carries its pin to the new run, and pinned completed logs are protected from automatic history cleanup. Closing a completed log manually removes its pin.
 
 Pinned processes keep running when starting another mode. A conflicting port in a pinned process blocks the entire launch before any processes are stopped; the warning identifies the port, process, and original project. Explicit Stop and Reload actions still control pinned processes. Returning to a mode reuses its running pinned commands.
 

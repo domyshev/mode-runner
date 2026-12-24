@@ -3,7 +3,7 @@ import Foundation
 
 public enum OutputStream: Sendable { case stdout, stderr }
 
-public enum ProcessStatus: Equatable, Sendable {
+public enum ProcessStatus: Codable, Equatable, Sendable {
     case notRunning
     case starting
     case running(pid: Int32)
@@ -12,6 +12,10 @@ public enum ProcessStatus: Equatable, Sendable {
     case signalled(signal: Int32)
     case failed(message: String)
     case unobservedExit
+
+    public var isActive: Bool {
+        switch self { case .starting, .running, .stopping: true; default: false }
+    }
 }
 
 public enum ProcessEvent: Sendable {
@@ -57,8 +61,13 @@ public actor ProcessSupervisor {
 
         var stdoutPipe: [Int32] = [0, 0]
         var stderrPipe: [Int32] = [0, 0]
-        guard pipe(&stdoutPipe) == 0, pipe(&stderrPipe) == 0 else {
+        guard pipe(&stdoutPipe) == 0 else {
             throw ProcessSupervisorError.spawnFailed(spec.executable, errno)
+        }
+        guard pipe(&stderrPipe) == 0 else {
+            let code = errno
+            stdoutPipe.forEach { close($0) }
+            throw ProcessSupervisorError.spawnFailed(spec.executable, code)
         }
         for descriptor in stdoutPipe + stderrPipe {
             _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
@@ -78,8 +87,16 @@ public actor ProcessSupervisor {
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP))
+        let flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+        posix_spawnattr_setflags(&attributes, Int16(flags))
         posix_spawnattr_setpgroup(&attributes, 0)
+        var mask = sigset_t()
+        sigemptyset(&mask)
+        posix_spawnattr_setsigmask(&attributes, &mask)
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        for signal in [SIGINT, SIGTERM, SIGHUP, SIGPIPE] { sigaddset(&defaults, signal) }
+        posix_spawnattr_setsigdefault(&attributes, &defaults)
 
         var pid: pid_t = 0
         let environment = ProcessInfo.processInfo.environment.merging(spec.environment) { _, configured in configured }
@@ -118,13 +135,20 @@ public actor ProcessSupervisor {
         }
         guard let process = processes[runID] else { return }
         eventHandler(.status(runID: runID, status: .stopping))
-        if policy.sigint { killpg(process.pid, SIGINT) }
-        if policy.sigkill {
-            if policy.sigint {
-                let nanos = UInt64(max(0, policy.timeout.seconds) * 1_000_000_000)
-                try? await Task.sleep(nanoseconds: nanos)
+        if policy.sigint {
+            let members = processGroupMembers(process.pid)
+            killpg(process.pid, SIGINT)
+            if policy.sigkill {
+                await waitForExit(members, grace: policy.timeout.seconds)
+                if processes[runID]?.pid == process.pid, members.contains(where: \.isAlive) {
+                    killpg(process.pid, SIGKILL)
+                } else {
+                    // A shell may exit on SIGINT while a child keeps the group alive.
+                    for member in members where member.isAlive { kill(member.pid, SIGKILL) }
+                }
             }
-            if processes[runID] != nil { killpg(process.pid, SIGKILL) }
+        } else if policy.sigkill {
+            killpg(process.pid, SIGKILL)
         }
     }
 
@@ -183,8 +207,26 @@ public actor ProcessSupervisor {
             for target in targets.reversed() where target.isAlive { kill(target.pid, SIGINT) }
         }
         if policy.sigkill {
-            if policy.sigint { try? await Task.sleep(for: .seconds(max(0, policy.timeout.seconds))) }
+            if policy.sigint { await waitForExit(targets, grace: policy.timeout.seconds) }
             for target in targets.reversed() where target.isAlive { kill(target.pid, SIGKILL) }
+        }
+    }
+
+    private func waitForExit(_ identities: [ProcessIdentity], grace: Double) async {
+        let deadline = ContinuousClock.now + .seconds(min(86_400, max(0, grace)))
+        while identities.contains(where: \.isAlive), ContinuousClock.now < deadline, !Task.isCancelled {
+            try? await Task.sleep(until: min(deadline, ContinuousClock.now + .milliseconds(50)), clock: .continuous)
+        }
+    }
+
+    private func processGroupMembers(_ group: pid_t) -> [ProcessIdentity] {
+        let size = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(group), nil, 0)
+        var pids = [pid_t](repeating: 0, count: max(16, Int(size) / MemoryLayout<pid_t>.stride + 16))
+        let count = pids.withUnsafeMutableBytes {
+            Int(proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(group), $0.baseAddress, Int32($0.count)))
+        } / MemoryLayout<pid_t>.stride
+        return pids.prefix(max(0, min(count, pids.count))).compactMap { pid in
+            pid > 0 ? ProcessIdentity.read(pid: pid) : nil
         }
     }
 
@@ -274,7 +316,7 @@ public actor ProcessSupervisor {
     }
 }
 
-private func withCStringArray<R>(_ strings: [String], body: ([UnsafeMutablePointer<CChar>?]) -> R) -> R {
+func withCStringArray<R>(_ strings: [String], body: ([UnsafeMutablePointer<CChar>?]) -> R) -> R {
     let pointers = strings.map { strdup($0) }
     defer { pointers.forEach { free($0) } }
     return body(pointers + [nil])

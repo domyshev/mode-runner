@@ -27,6 +27,7 @@ public struct DiscoveredProcess: Sendable {
         let capacity = max(256, Int(proc_listallpids(nil, 0)) + 256)
         var pids = [Int32](repeating: 0, count: capacity)
         let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        var argumentBuffer = [UInt8](repeating: 0, count: 1_048_576)
         return pids.prefix(max(0, min(Int(count), capacity))).compactMap { pid in
             guard pid > 0, pid != getpid(), let identity = ProcessIdentity.read(pid: pid) else { return nil }
             var info = proc_bsdinfo()
@@ -36,14 +37,13 @@ public struct DiscoveredProcess: Sendable {
             let cwd = withUnsafePointer(to: &paths.pvi_cdir.vip_path) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
             }
-            guard !cwd.isEmpty, let arguments = arguments(pid: pid), !arguments.isEmpty else { return nil }
+            guard !cwd.isEmpty, let arguments = arguments(pid: pid, bytes: &argumentBuffer), !arguments.isEmpty else { return nil }
             return DiscoveredProcess(identity: identity, parentPID: Int32(info.pbi_ppid), arguments: arguments, cwd: cwd)
         }
     }
 
-    private static func arguments(pid: Int32) -> [String]? {
+    private static func arguments(pid: Int32, bytes: inout [UInt8]) -> [String]? {
         var mib = [CTL_KERN, KERN_PROCARGS2, pid]
-        var bytes = [UInt8](repeating: 0, count: 1_048_576)
         var size = bytes.count
         let result = bytes.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
         guard result == 0, size > MemoryLayout<Int32>.size else { return nil }

@@ -7,6 +7,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "ModeRunner", targets: ["ModeRunnerApp"]),
+        .executable(name: "mode-runner", targets: ["ModeRunnerCLI"]),
         .library(name: "ModeRunnerCore", targets: ["ModeRunnerCore"]),
     ],
     dependencies: [
@@ -22,6 +23,7 @@ let package = Package(
             dependencies: ["ModeRunnerCore"],
             resources: [.process("Resources")]
         ),
+        .executableTarget(name: "ModeRunnerCLI", dependencies: ["ModeRunnerCore"]),
         .testTarget(
             name: "ModeRunnerCoreTests",
             dependencies: ["ModeRunnerCore"]
